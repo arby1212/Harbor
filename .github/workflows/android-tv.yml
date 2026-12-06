@@ -21,7 +21,7 @@ env:
 
 jobs:
   build-android-tv:
-    name: Build Harbor TV APK (${{ inputs.target_arch || 'armv7' }})
+    name: Build Harbor TV APK (${{ inputs.target_arch || 'armv7' }} + emulator x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -35,25 +35,33 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK & SDK platforms
+      - name: Configure Android SDK & install NDK
         shell: bash
         run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
           NDK_VERSION="27.2.12479018"
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager \
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;${NDK_VERSION}"
-          echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: armv7-linux-androideabi,aarch64-linux-android
+          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -117,10 +125,12 @@ jobs:
           print("Patched AndroidManifest.xml successfully.")
           PY
 
-      - name: Build Android TV APK
-        run: pnpm tauri android build --apk --target ${{ inputs.target_arch || 'armv7' }}
+      - name: Build Android TV APK (Chromecast 4K target + emulator x86_64)
+        run: |
+          pnpm tauri android build --apk --target ${{ inputs.target_arch || 'armv7' }}
+          pnpm tauri android build --apk --target x86_64
 
-      - name: Sign release APK for sideloading
+      - name: Sign release APKs for sideloading
         shell: bash
         run: |
           set -euo pipefail
@@ -150,9 +160,65 @@ jobs:
           done
           ls -lh dist-apk/
 
-      - name: Upload APK artifact
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: harbor-android-tv-${{ inputs.target_arch || 'armv7' }}
+          name: harbor-android-tv-apks
           path: dist-apk/*.apk
           if-no-files-found: error
+
+  simulate-chromecast:
+    name: Simulate on Android TV (Chromecast) Emulator
+    needs: build-android-tv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Download built APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: harbor-android-tv-apks
+          path: apks
+
+      - name: Enable KVM for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot Android TV emulator and test Harbor APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: android-tv
+          arch: x86_64
+          profile: tv_1080p
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            mkdir -p sim-output
+            X86_APK="$(find apks -name '*x86_64*signed.apk' -o -name '*universal*signed.apk' | head -n 1)"
+            if [[ -z "$X86_APK" ]]; then
+              X86_APK="$(find apks -name '*.apk' | head -n 1)"
+            fi
+            echo "Installing $X86_APK on Android TV emulator..."
+            adb install -r "$X86_APK"
+            adb logcat -c
+            adb shell monkey -p app.harbor -c android.intent.category.LEANBACK_LAUNCHER 1 || adb shell am start -n app.harbor/.MainActivity
+            sleep 15
+            adb exec-out screencap -p > sim-output/screen-1-boot.png
+            adb shell input keyevent KEYCODE_DPAD_DOWN
+            sleep 2
+            adb shell input keyevent KEYCODE_DPAD_RIGHT
+            sleep 2
+            adb exec-out screencap -p > sim-output/screen-2-nav.png
+            adb logcat -d > sim-output/logcat.txt
+            echo "=== FATAL EXCEPTIONS ==="
+            grep -C 5 "FATAL EXCEPTION" sim-output/logcat.txt || echo "No FATAL EXCEPTION found."
+
+      - name: Upload Chromecast simulation screenshots & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromecast-simulation-results
+          path: sim-output/
